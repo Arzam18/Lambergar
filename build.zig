@@ -5,7 +5,7 @@ const std = @import("std");
 // zig build -Dtarget=x86_64-windows -Dcpu=raptorlake --release=fast
 // zig build -Dtarget=x86_64-windows --release=fast
 // zig build -Dtarget=x86_64-linux --release=fast
-// Release NNUE builds require x86-64 with AVX2.
+// NNUE inference uses x86 AVX2/AVX-VNNI or baseline AArch64 NEON.
 
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});

@@ -172,6 +172,7 @@ python package_release.py --zig "C:\path\to\zig.exe"
 - **Linux AVX2**: `x86_64-linux`, `x86_64_v3`
 - **Linux static AVX2**: `x86_64-linux-musl`, `x86_64_v3`
 - **Intel macOS AVX2**: `x86_64-macos`, `x86_64_v3`
+- **Android ARM64 NEON**: `aarch64-linux-android.24` (baseline ARMv8-A Advanced SIMD; no optional dot-product extension required)
 
 Notes:
 - NNUE currently uses x86-64 AVX2 inline assembly, so older x86-64 targets such as Vintage and POPCNT are not built.
