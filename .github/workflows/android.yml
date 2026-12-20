@@ -1,0 +1,161 @@
+name: Lambergar Android ARM64 NEON
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    name: Build Android ARM64 NEON (API 24)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build utilities
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl xz-utils file binutils
+
+      - name: Install Zig 0.15.1
+        run: |
+          VERSION="0.15.1"
+          ARCHIVE="zig-x86_64-linux-${VERSION}.tar.xz"
+          curl --fail --location --retry 3 \
+            "https://ziglang.org/download/${VERSION}/${ARCHIVE}" \
+            --output "$ARCHIVE"
+          tar -xf "$ARCHIVE"
+          ZIG_DIR="$PWD/zig-x86_64-linux-${VERSION}"
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
+
+      - name: Install Android NDK r27c
+        run: |
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [ ! -d "$SDK" ]; then
+            echo "Android SDK directory not found: $SDK"
+            exit 1
+          fi
+
+          SDKMANAGER="$SDK/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$SDK/cmdline-tools" -type f -name sdkmanager -perm -111 2>/dev/null | sort -V | tail -n 1)"
+          fi
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "sdkmanager was not found under $SDK/cmdline-tools"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "ndk;27.2.12479018"
+
+          NDK="$SDK/ndk/27.2.12479018"
+          TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64"
+          SYSROOT="$TOOLCHAIN/sysroot"
+          test -x "$TOOLCHAIN/bin/aarch64-linux-android24-clang"
+          test -d "$SYSROOT/usr/lib/aarch64-linux-android/24"
+
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK" >> "$GITHUB_ENV"
+          echo "ANDROID_TOOLCHAIN=$TOOLCHAIN" >> "$GITHUB_ENV"
+          echo "ANDROID_SYSROOT=$SYSROOT" >> "$GITHUB_ENV"
+
+      - name: Create Android libc configuration
+        run: |
+          cat > android-libc.conf <<EOF
+          include_dir=$ANDROID_SYSROOT/usr/include
+          sys_include_dir=$ANDROID_SYSROOT/usr/include/aarch64-linux-android
+          crt_dir=$ANDROID_SYSROOT/usr/lib/aarch64-linux-android/24
+          msvc_lib_dir=
+          kernel32_lib_dir=
+          gcc_dir=
+          EOF
+          cat android-libc.conf
+
+      - name: Format modified Zig sources
+        run: zig fmt src/nnue.zig src/uci.zig
+
+      - name: Build Android ARM64 NEON
+        run: |
+          zig build \
+            -Dtarget=aarch64-linux-android.24 \
+            --libc android-libc.conf
+
+      - name: Verify Android ARM64 binary and NEON code
+        run: |
+          BIN="zig-out/bin/lambergar"
+          test -x "$BIN"
+
+          echo "===== FILE ====="
+          file "$BIN"
+          echo "===== ELF HEADER ====="
+          readelf -h "$BIN" | grep -E 'Class:|Data:|Type:|Machine:'
+          file "$BIN" | grep -qi 'ARM aarch64'
+          readelf -h "$BIN" | grep -q 'AArch64'
+
+          OBJDUMP="$ANDROID_TOOLCHAIN/bin/llvm-objdump"
+          "$OBJDUMP" --disassemble "$BIN" > android-arm64.disassembly
+          if ! grep -Eq '\b(mul|smull|smlal|saddlp|sadalp|sxtl|sshll)\s+v' android-arm64.disassembly; then
+            echo "ERROR: expected ARM Advanced SIMD instructions were not found in the binary."
+            exit 1
+          fi
+          echo "Confirmed ARM Advanced SIMD instructions in the Android executable."
+
+          mkdir -p release
+          cp "$BIN" release/lambergar-android-arm64-neon
+          chmod +x release/lambergar-android-arm64-neon
+          ls -lh release/lambergar-android-arm64-neon
+
+      - name: Upload Android ARM64 NEON engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: lambergar-android-arm64-neon-api24
+          path: release/lambergar-android-arm64-neon
+          if-no-files-found: error
+
+  test-native-arm64:
+    name: Test NNUE NEON on native ARM64 Linux
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build utilities
+        run: sudo apt-get update && sudo apt-get install -y curl xz-utils
+
+      - name: Install Zig 0.15.1
+        run: |
+          VERSION="0.15.1"
+          ARCHIVE="zig-aarch64-linux-${VERSION}.tar.xz"
+          curl --fail --location --retry 3 \
+            "https://ziglang.org/download/${VERSION}/${ARCHIVE}" \
+            --output "$ARCHIVE"
+          tar -xf "$ARCHIVE"
+          ZIG_DIR="$PWD/zig-aarch64-linux-${VERSION}"
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+          "$ZIG_DIR/zig" version
+
+      - name: Format modified Zig sources
+        run: zig fmt src/nnue.zig src/uci.zig
+
+      - name: Run AArch64 NNUE tests
+        run: zig build test
+
+      - name: Build native AArch64 engine
+        run: zig build
+
+      - name: Verify UCI and selected backend
+        run: |
+          printf 'uci\nisready\nquit\n' | ./zig-out/bin/lambergar > uci-check.txt
+          cat uci-check.txt
+          grep -q '^uciok$' uci-check.txt
+          grep -q '^readyok$' uci-check.txt
+          grep -q 'NNUE SIMD backend ARM NEON' uci-check.txt
