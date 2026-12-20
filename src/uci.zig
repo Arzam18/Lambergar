@@ -303,6 +303,7 @@ pub fn uci_loop(allocator: std.mem.Allocator) !void {
             printout(stdout, "id name Lambergar 1.6\n", .{});
             printout(stdout, "id author Janez Podobnik\n", .{});
             printout(stdout, "info string built with Zig {d}.{d}.{d}\n", .{ builtin.zig_version.major, builtin.zig_version.minor, builtin.zig_version.patch });
+            printout(stdout, "info string NNUE SIMD backend {s}\n", .{nnue.backend_name()});
             printout(stdout, "option name Hash type spin default {d} min {d} max {d}\n", .{ HASH_SIZE_DEFAULT, HASH_SIZE_MIN, HASH_SIZE_MAX });
             if (comptime builtin.os.tag == .windows) {
                 printout(stdout, "option name LargePages type check default false\n", .{});

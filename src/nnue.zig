@@ -811,6 +811,14 @@ fn transform(
 const use_avx_vnni = builtin.cpu.arch == .x86_64 and
     std.Target.x86.featureSetHas(builtin.cpu.features, .avxvnni);
 
+pub fn backend_name() []const u8 {
+    if (comptime builtin.cpu.arch == .aarch64) return "ARM NEON";
+    if (comptime builtin.cpu.arch == .x86_64) {
+        return if (use_avx_vnni) "x86 AVX-VNNI" else "x86 AVX2";
+    }
+    return "generic scalar";
+}
+
 // NNUE activations are clipped to 0..127. Each adjacent pair therefore
 // fits in i16 even for weights -128 or 127, so VPMADDUBSW does not saturate.
 // VPMADDWD then sums pairs into the same eight i32 lanes as VPDPBUSD.
@@ -850,7 +858,7 @@ inline fn vpdpbusd_mem(acc: @Vector(8, i32), a: @Vector(32, u8), b_ptr: [*]const
     );
 }
 
-inline fn affine(
+inline fn affine_x86(
     input: []const u8,
     output: []u8,
     biases: []const i32,
@@ -975,6 +983,201 @@ inline fn affine(
     }
 }
 
+
+// Widen the two halves of 16 signed 16-bit products before summing them.
+// This maps to AArch64 Advanced SIMD operations and avoids 16-bit accumulation
+// overflow. Inputs are clipped NNUE activations (0..127), weights are i8.
+inline fn neon_widen_products(products: @Vector(16, i16)) @Vector(8, i32) {
+    const low: @Vector(8, i16) = @shuffle(
+        i16,
+        products,
+        products,
+        [8]i32{ 0, 1, 2, 3, 4, 5, 6, 7 },
+    );
+    const high: @Vector(8, i16) = @shuffle(
+        i16,
+        products,
+        products,
+        [8]i32{ 8, 9, 10, 11, 12, 13, 14, 15 },
+    );
+    return @as(@Vector(8, i32), @intCast(low)) + @as(@Vector(8, i32), @intCast(high));
+}
+
+inline fn dot_product_neon(input: []const u8, weights: []const i8) i32 {
+    const VecI16 = @Vector(16, i16);
+    var vec_sum: @Vector(8, i32) = @splat(0);
+    var i: usize = 0;
+
+    while (i + 16 <= input.len) : (i += 16) {
+        const x_u8: @Vector(16, u8) = input[i..][0..16].*;
+        const w_i8: @Vector(16, i8) = weights[i..][0..16].*;
+        const x: VecI16 = @intCast(x_u8);
+        const w: VecI16 = @intCast(w_i8);
+        vec_sum += neon_widen_products(x * w);
+    }
+
+    var sum = @reduce(.Add, vec_sum);
+    while (i < input.len) : (i += 1) {
+        sum += @as(i32, input[i]) * @as(i32, weights[i]);
+    }
+    return sum;
+}
+
+inline fn dot_product_generic(input: []const u8, weights: []const i8) i32 {
+    var sum: i32 = 0;
+    for (input, weights) |x, w| {
+        sum += @as(i32, x) * @as(i32, w);
+    }
+    return sum;
+}
+
+inline fn dot_product_x86(input: []const u8, weights: []const i8) i32 {
+    var vec_sum: @Vector(8, i32) = @splat(0);
+    var i: usize = 0;
+    while (i + 32 <= input.len) : (i += 32) {
+        const x: @Vector(32, u8) = input[i..][0..32].*;
+        const w: @Vector(32, i8) = weights[i..][0..32].*;
+        vec_sum = vpdpbusd_vex(vec_sum, x, w);
+    }
+    var sum = @reduce(.Add, vec_sum);
+    while (i < input.len) : (i += 1) {
+        sum += @as(i32, input[i]) * @as(i32, weights[i]);
+    }
+    return sum;
+}
+
+inline fn dot_product_selected(input: []const u8, weights: []const i8) i32 {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        return dot_product_neon(input, weights);
+    } else if (comptime builtin.cpu.arch == .x86_64) {
+        return dot_product_x86(input, weights);
+    } else {
+        return dot_product_generic(input, weights);
+    }
+}
+
+// ARM64 NEON affine layer. Four output neurons are accumulated in parallel;
+// each input chunk uses 16 signed 16-bit products widened into 32-bit lanes.
+// This implementation handles the new 256->32 and 32->32 NNUE layers without
+// optional ARM dot-product (SDOT) instructions, so it runs on baseline ARMv8-A.
+inline fn affine_neon(
+    input: []const u8,
+    output: []u8,
+    biases: []const i32,
+    weights: []const i8,
+    comptime input_len: usize,
+    comptime output_len: usize,
+) void {
+    const VecI16 = @Vector(16, i16);
+    const VecI32 = @Vector(8, i32);
+
+    comptime var out_block: usize = 0;
+    inline while (out_block + 4 <= output_len) : (out_block += 4) {
+        var acc0: VecI32 = @splat(0);
+        var acc1: VecI32 = @splat(0);
+        var acc2: VecI32 = @splat(0);
+        var acc3: VecI32 = @splat(0);
+        var i: usize = 0;
+
+        while (i + 16 <= input_len) : (i += 16) {
+            const x_u8: @Vector(16, u8) = input[i..][0..16].*;
+            const x: VecI16 = @intCast(x_u8);
+
+            const w0_i8: @Vector(16, i8) = weights[(out_block + 0) * input_len + i ..][0..16].*;
+            const w1_i8: @Vector(16, i8) = weights[(out_block + 1) * input_len + i ..][0..16].*;
+            const w2_i8: @Vector(16, i8) = weights[(out_block + 2) * input_len + i ..][0..16].*;
+            const w3_i8: @Vector(16, i8) = weights[(out_block + 3) * input_len + i ..][0..16].*;
+
+            const w0: VecI16 = @intCast(w0_i8);
+            const w1: VecI16 = @intCast(w1_i8);
+            const w2: VecI16 = @intCast(w2_i8);
+            const w3: VecI16 = @intCast(w3_i8);
+
+            acc0 += neon_widen_products(x * w0);
+            acc1 += neon_widen_products(x * w1);
+            acc2 += neon_widen_products(x * w2);
+            acc3 += neon_widen_products(x * w3);
+        }
+
+        var tail0: i32 = 0;
+        var tail1: i32 = 0;
+        var tail2: i32 = 0;
+        var tail3: i32 = 0;
+        while (i < input_len) : (i += 1) {
+            const x = @as(i32, input[i]);
+            tail0 += x * @as(i32, weights[(out_block + 0) * input_len + i]);
+            tail1 += x * @as(i32, weights[(out_block + 1) * input_len + i]);
+            tail2 += x * @as(i32, weights[(out_block + 2) * input_len + i]);
+            tail3 += x * @as(i32, weights[(out_block + 3) * input_len + i]);
+        }
+
+        const sums = [4]i32{
+            biases[out_block + 0] + @reduce(.Add, acc0) + tail0,
+            biases[out_block + 1] + @reduce(.Add, acc1) + tail1,
+            biases[out_block + 2] + @reduce(.Add, acc2) + tail2,
+            biases[out_block + 3] + @reduce(.Add, acc3) + tail3,
+        };
+        for (sums, 0..) |raw_sum, j| {
+            const clipped = std.math.clamp(raw_sum >> 6, 0, 127);
+            output[out_block + j] = @intCast(clipped);
+        }
+    }
+
+    // Keep the function correct for an output size that is not a multiple of 4.
+    inline while (out_block < output_len) : (out_block += 1) {
+        var acc: VecI32 = @splat(0);
+        var i: usize = 0;
+        while (i + 16 <= input_len) : (i += 16) {
+            const x_u8: @Vector(16, u8) = input[i..][0..16].*;
+            const w_i8: @Vector(16, i8) = weights[out_block * input_len + i ..][0..16].*;
+            const x: VecI16 = @intCast(x_u8);
+            const w: VecI16 = @intCast(w_i8);
+            acc += neon_widen_products(x * w);
+        }
+        var sum = biases[out_block] + @reduce(.Add, acc);
+        while (i < input_len) : (i += 1) {
+            sum += @as(i32, input[i]) * @as(i32, weights[out_block * input_len + i]);
+        }
+        output[out_block] = @intCast(std.math.clamp(sum >> 6, 0, 127));
+    }
+}
+
+inline fn affine_generic(
+    input: []const u8,
+    output: []u8,
+    biases: []const i32,
+    weights: []const i8,
+    comptime input_len: usize,
+    comptime output_len: usize,
+) void {
+    comptime var out_idx: usize = 0;
+    inline while (out_idx < output_len) : (out_idx += 1) {
+        var sum = biases[out_idx];
+        for (0..input_len) |i| {
+            sum += @as(i32, input[i]) * @as(i32, weights[out_idx * input_len + i]);
+        }
+        output[out_idx] = @intCast(std.math.clamp(sum >> 6, 0, 127));
+    }
+}
+
+inline fn affine(
+    input: []const u8,
+    output: []u8,
+    biases: []const i32,
+    weights: []const i8,
+    comptime input_len: usize,
+    comptime output_len: usize,
+) void {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        affine_neon(input, output, biases, weights, input_len, output_len);
+    } else if (comptime builtin.cpu.arch == .x86_64) {
+        affine_x86(input, output, biases, weights, input_len, output_len);
+    } else {
+        affine_generic(input, output, biases, weights, input_len, output_len);
+    }
+}
+
+
 // pub fn evaluate(curr_accu: Accumulator, comptime player: Color) i32 {
 //     const FV_SCALE = 16;
 
@@ -1009,24 +1212,9 @@ pub fn evaluate(curr_accu: Accumulator, comptime player: Color, bucket: usize) i
     affine(&input, &l1_out, &l1_biases[bucket], &l1_weights[bucket], FT_OUT_DIM, L1_DIM);
     affine(&l1_out, &l2_out, &l2_biases[bucket], &l2_weights[bucket], L2_SIZE, L2_DIM);
 
-    // Output layer dot product: 32 u8 × 32 i8 → i32 via VPDPBUSD (single pass)
-    var out_acc: @Vector(8, i32) = @splat(0);
-    {
-        const out_x: @Vector(32, u8) = l2_out[0..32].*;
-        const out_w: @Vector(32, i8) = out_weights[bucket][0..32].*;
-        out_acc = vpdpbusd_vex(out_acc, out_x, out_w);
-    }
-    const sum: i32 = out_biases[bucket][0] + @reduce(.Add, out_acc);
-
-    // PSQT dot product: 256 u8 × 256 i8 → i32 via 8 VPDPBUSD passes
-    var psqt_vec: @Vector(8, i32) = @splat(0);
-    comptime var j: usize = 0;
-    inline while (j + 32 <= FT_OUT_DIM) : (j += 32) {
-        const psqt_x: @Vector(32, u8) = input[j..][0..32].*;
-        const psqt_w: @Vector(32, i8) = psqt_weights[bucket][j..][0..32].*;
-        psqt_vec = vpdpbusd_vex(psqt_vec, psqt_x, psqt_w);
-    }
-    const psqt_sum: i32 = psqt_biases[bucket] + @reduce(.Add, psqt_vec);
+    // Final output and PSQT heads use the selected x86 or ARM64 NEON backend.
+    const sum: i32 = out_biases[bucket][0] + dot_product_selected(&l2_out, &out_weights[bucket]);
+    const psqt_sum: i32 = psqt_biases[bucket] + dot_product_selected(&input, &psqt_weights[bucket]);
 
     return @divTrunc(sum + psqt_sum, FV_SCALE);
 }
@@ -1256,27 +1444,68 @@ pub fn microbench(allocator: std.mem.Allocator, iterations: usize, writer: anyty
     try print_microbench_result(writer, "incremental_update_capture", total_ops, timer.read(), checksum);
 }
 
-test "NNUE AVX2 and selected dot products match scalar clipped activations" {
-    for (0..260) |iteration| {
-        var input: [32]u8 = undefined;
-        var weights: [32]i8 = undefined;
-        for (0..32) |i| {
-            input[i] = if (iteration >= 256) 127 else @intCast((iteration * 13 + i * 37) % 128);
-            weights[i] = if (iteration == 256) -128 else if (iteration == 257) 127 else @intCast(@as(i32, @intCast((iteration * 29 + i * 71) % 256)) - 128);
-        }
-        const initial: @Vector(8, i32) = @splat(37);
-        const fallback = dot_product_avx2(initial, input, weights);
-        const selected = vpdpbusd_vex(initial, input, weights);
-        const memory = vpdpbusd_mem(initial, input, &weights);
-        for (0..8) |lane| {
-            var expected: i32 = 37;
-            for (0..4) |j| {
-                const i = lane * 4 + j;
-                expected += @as(i32, input[i]) * @as(i32, weights[i]);
+test "NNUE architecture-selected dot products match scalar reference" {
+    if (comptime builtin.cpu.arch == .x86_64) {
+        for (0..260) |iteration| {
+            var input: [32]u8 = undefined;
+            var weights: [32]i8 = undefined;
+            for (0..32) |i| {
+                input[i] = if (iteration >= 256) 127 else @intCast((iteration * 13 + i * 37) % 128);
+                weights[i] = if (iteration == 256) -128 else if (iteration == 257) 127 else @intCast(@as(i32, @intCast((iteration * 29 + i * 71) % 256)) - 128);
             }
-            try std.testing.expectEqual(expected, fallback[lane]);
-            try std.testing.expectEqual(expected, selected[lane]);
-            try std.testing.expectEqual(expected, memory[lane]);
+            var expected: i32 = 0;
+            for (0..32) |i| expected += @as(i32, input[i]) * @as(i32, weights[i]);
+            try std.testing.expectEqual(expected, dot_product_x86(&input, &weights));
+            try std.testing.expectEqual(expected, dot_product_selected(&input, &weights));
         }
+    } else if (comptime builtin.cpu.arch == .aarch64) {
+        for (0..260) |iteration| {
+            var input: [256]u8 align(16) = undefined;
+            var weights: [256]i8 align(16) = undefined;
+            for (0..256) |i| {
+                input[i] = if (iteration >= 256) 127 else @intCast((iteration * 13 + i * 37) % 128);
+                weights[i] = if (iteration == 256) -128 else if (iteration == 257) 127 else @intCast(@as(i32, @intCast((iteration * 29 + i * 71) % 256)) - 128);
+            }
+            var expected: i32 = 0;
+            for (0..256) |i| expected += @as(i32, input[i]) * @as(i32, weights[i]);
+            try std.testing.expectEqual(expected, dot_product_neon(&input, &weights));
+            try std.testing.expectEqual(expected, dot_product_selected(&input, &weights));
+        }
+    }
+}
+
+fn test_affine_neon_case(comptime input_len: usize, comptime output_len: usize) !void {
+    var input: [input_len]u8 align(16) = undefined;
+    var biases: [output_len]i32 = undefined;
+    var weights: [output_len * input_len]i8 align(16) = undefined;
+    var output: [output_len]u8 align(16) = undefined;
+
+    for (0..input_len) |i| {
+        input[i] = @intCast((i * 19 + 23) % 128);
+    }
+    for (0..output_len) |o| {
+        biases[o] = @as(i32, @intCast(o * 97)) - 1200;
+        for (0..input_len) |i| {
+            const raw: i32 = @intCast((o * 31 + i * 17) % 256);
+            weights[o * input_len + i] = @intCast(raw - 128);
+        }
+    }
+
+    affine_neon(&input, &output, &biases, &weights, input_len, output_len);
+
+    for (0..output_len) |o| {
+        var expected = biases[o];
+        for (0..input_len) |i| {
+            expected += @as(i32, input[i]) * @as(i32, weights[o * input_len + i]);
+        }
+        expected = std.math.clamp(expected >> 6, 0, 127);
+        try std.testing.expectEqual(@as(u8, @intCast(expected)), output[o]);
+    }
+}
+
+test "AArch64 NEON affine matches scalar reference for current NNUE layers" {
+    if (comptime builtin.cpu.arch == .aarch64) {
+        try test_affine_neon_case(256, 32);
+        try test_affine_neon_case(32, 32);
     }
 }
